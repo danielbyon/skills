@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { readChangesets } from '@changesets/read';
 import { marked } from 'marked';
 import { parse } from 'yaml';
@@ -101,7 +102,7 @@ function validatePlugin(version) {
 
 async function validateChangesets() {
   const config = json('.changeset/config.json');
-  assert.deepEqual(config.privatePackages, { version: true, tag: false });
+  assert.deepEqual(config.privatePackages, { version: true, tag: true });
   assert.equal(config.commit, false);
   const changes = await readChangesets(process.cwd());
   const paths = new Set(['config.json']);
@@ -118,18 +119,25 @@ async function validateChangesets() {
   return changes;
 }
 
-function checkImpact({ base, body }, changes) {
+function checkImpact({ base, body, head }, changes) {
   const diff = (...opts) => git('diff', '--name-only', '--no-renames', '-z', ...opts, base, 'HEAD')
     .split('\0').filter(Boolean);
   const added = new Set(diff('--diff-filter=A'));
+  const prior = path => JSON.parse(git('show', base + ':' + path));
+  const before = added.has('package.json') ? '0.0.0' : prior('package.json').version;
+  if (pkg.version !== before) {
+    assert.equal(head.ref, 'changeset-release/main', 'Only the version PR may change the version');
+    assert(!changes.length && diff('--diff-filter=D').some(path => /^\.changeset\/.+\.md$/.test(path)),
+      'The version PR must consume the pending changesets');
+    assert(diff().includes('CHANGELOG.md'), 'Missing generated changelog');
+    if (before === '0.0.0') assert.equal(pkg.version, '1.0.0');
+  }
   if (changes.some(c => added.has('.changeset/' + c.id + '.md'))) return;
 
-  // Always run the same suite. A version-only manifest edit carries no new behavior.
+  // Changesets updates both versions. Script or other metadata edits still need review.
   const relevant = diff().some(path => {
-    if (path === manifest && !added.has(path)) {
-      const prior = JSON.parse(git('show', base + ':' + path));
-      return JSON.stringify({ ...prior, version: undefined }) !==
-        JSON.stringify({ ...json(path), version: undefined });
+    if (path === manifest || path === 'package.json') {
+      return added.has(path) || !isDeepStrictEqual({ ...prior(path), version: pkg.version }, json(path));
     }
     return /^(plugins\/|\.agents\/|docs\/|\.github\/workflows\/|scripts\/|\.changeset\/config\.json$|AGENTS\.md$|README\.md$)/.test(path);
   });
@@ -157,6 +165,6 @@ if (process.env.GITHUB_EVENT_NAME === 'pull_request') {
   const pr = json(process.env.GITHUB_EVENT_PATH).pull_request;
   assert.equal(git('rev-parse', 'HEAD^1').trim(), pr.base.sha, 'Check the current PR merge base');
   assert.equal(git('rev-parse', 'HEAD^2').trim(), pr.head.sha, 'Check the current PR head');
-  checkImpact({ base: pr.base.sha, body: pr.body }, changes);
+  checkImpact({ base: pr.base.sha, body: pr.body, head: pr.head }, changes);
 }
 console.log('Validated package, marketplace, skill resources and changesets.');

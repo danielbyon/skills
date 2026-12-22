@@ -3,71 +3,49 @@ on:
   push:
     branches: [main]
 
-permissions:
-  contents: read
+concurrency:
+  group: skills-releases
+  queue: max
 
 jobs:
-  prepare:
+  release:
     runs-on: ubuntu-latest
-    concurrency:
-      group: prepare-skills
-      cancel-in-progress: ${{ github.run_attempt == 1 }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # A rerun must see the live branch, not a remote ref reset to the old event.
-          ref: refs/heads/main
-          fetch-depth: 0
-          persist-credentials: false
-      - id: pending
-        run: |
-          if [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] && compgen -G '.changeset/*.md' >/dev/null; then
-            echo 'prepare=true' >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: steps.pending.outputs.prepare == 'true'
-        with:
-          node-version: 24
-      - if: steps.pending.outputs.prepare == 'true'
-        run: npm ci --ignore-scripts
-      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
-        if: steps.pending.outputs.prepare == 'true'
-        id: app
-        with:
-          client-id: ${{ vars.SKILLS_APP_CLIENT_ID }}
-          private-key: ${{ secrets.SKILLS_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-pull-requests: write
-      - uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
-        if: steps.pending.outputs.prepare == 'true'
-        with:
-          github-token: ${{ steps.app.outputs.token }}
-          version-script: npm run version-packages
-          push-with-git-cli: true
-          create-github-releases: false
-          push-git-tags: false
-          pr-title: Version Skills
-
-  publish:
-    runs-on: ubuntu-latest
-    concurrency:
-      group: publish-skills
-      queue: max
     permissions:
       contents: write
-      pull-requests: read
-      issues: read
-      attestations: read
+      pull-requests: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          persist-credentials: false
+      - id: select
+        shell: bash
+        run: |
+          if compgen -G '.changeset/*.md' >/dev/null; then
+            # A stale rerun must not reset the rolling version PR.
+            main=$(git ls-remote --exit-code origin refs/heads/main | cut -f1)
+            [[ "$main" == "$GITHUB_SHA" ]] || exit 0
+          else
+            # Only tag the push that advanced the version, never setup or a later push.
+            version=$(jq -er .version package.json)
+            [[ "$version" != 0.0.0 ]] || exit 0
+            before=$(git show HEAD^1:package.json | jq -er .version)
+            [[ "$version" != "$before" ]] || exit 0
+            if git show-ref --verify --quiet "refs/tags/v$version"; then
+              [[ "$(git rev-parse "refs/tags/v$version^{commit}")" == "$GITHUB_SHA" ]] ||
+                { echo "Conflicting tag v$version" >&2; exit 1; }
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.select.outputs.run == 'true'
         with:
           node-version: 24
-      - run: npm ci --ignore-scripts
-      - run: node scripts/release.mjs
-        env:
-          GH_TOKEN: ${{ github.token }}
-          IMMUTABLE_RELEASES_CONFIRMED: ${{ vars.SKILLS_IMMUTABLE_RELEASES_CONFIRMED }}
+      - if: steps.select.outputs.run == 'true'
+        run: npm ci --ignore-scripts
+      - uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
+        if: steps.select.outputs.run == 'true'
+        with:
+          version-script: npm run version-packages
+          publish-script: bash scripts/tag.sh
+          push-with-git-cli: true
+          pr-title: Version Skills

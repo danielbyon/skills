@@ -4,9 +4,6 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { parse } from 'yaml';
-import { binding } from '../scripts/authority.mjs';
-import { publish } from '../scripts/publication.mjs';
-import { bindPull, repository, versionMerge } from '../scripts/version-merge.mjs';
 
 const plugin = 'plugins/danielbyon-skills';
 const manifest = plugin + '/plugin.json';
@@ -42,10 +39,10 @@ function fixture(t) {
     git('commit', '-qm', msg);
     return git('rev-parse', 'HEAD');
   };
-  function check(body) {
+  function check(body, ref = 'feature') {
     if (body === undefined) return run('node', ['scripts/validate.mjs']);
     const pr = { base: { sha: git('rev-parse', 'HEAD^1') },
-      head: { sha: git('rev-parse', 'HEAD^2') }, body };
+      head: { ref, sha: git('rev-parse', 'HEAD^2') }, body };
     put('.tmp/event.json', { pull_request: pr });
     return run('node', ['scripts/validate.mjs'], {
       GITHUB_EVENT_NAME: 'pull_request', GITHUB_EVENT_PATH: file('.tmp/event.json'),
@@ -56,8 +53,8 @@ function fixture(t) {
   git('config', 'user.email', 'fixture@example.invalid');
   put('.github/workflows/ci.yml', 'name: Original');
   put('.gitignore', '/.tmp/\n/node_modules/\n');
-  const init = commit('Initial');
-  for (const path of ['scripts/validate.mjs', 'scripts/sync-version.mjs', '.changeset/config.json']) {
+  commit('Initial');
+  for (const path of ['scripts/validate.mjs', 'scripts/sync-version.mjs', 'scripts/tag.sh', '.changeset/config.json']) {
     put(path, readFileSync(path, 'utf8'));
   }
   for (const path of ['package.json', 'package-lock.json', manifest]) {
@@ -67,7 +64,7 @@ function fixture(t) {
     put(path, data);
   }
   put(catalog, { ...marketplace, plugins: [] });
-  const setup = commit('Setup');
+  commit('Setup');
   function launch() {
     put(change, major);
     put(catalog, marketplace);
@@ -76,29 +73,43 @@ function fixture(t) {
     put(skill + '/references/code-review.md', 'Code');
     return commit('Add the first skill');
   }
-  return { root, git, run, file, put, read, commit, check, init, setup, launch };
+  return { git, run, file, put, read, commit, check, launch };
 }
 
-test('real Changesets in a SHA-256 repo, every step through a protected integration', t => {
-  const { root, git, run, file, put, read, commit, check, init, setup, launch } = fixture(t);
+const workflow = name => parse(readFileSync('.github/workflows/' + name + '.yml', 'utf8'));
+const release = workflow('release');
+const action = release.jobs.release?.steps.find(s => s.uses?.startsWith('changesets/action@'));
+
+test('only a version merge tags the private root, even if main advances before the run', t => {
+  const { git, run, file, put, read, commit, check, launch } = fixture(t);
+  const select = release.jobs.release.steps.find(step => step.id === 'select').run;
+  // A local bare remote exercises the actual main check and tag lookup offline.
+  git('init', '--bare', '--object-format=sha256', '-q', '.tmp/origin');
+  git('remote', 'add', 'origin', file('.tmp/origin'));
+  function selected() {
+    put('.tmp/output', '');
+    run('bash', ['-eo', 'pipefail', '-c', select], {
+      GITHUB_SHA: git('rev-parse', 'HEAD'), GITHUB_OUTPUT: file('.tmp/output'),
+    });
+    return read('.tmp/output').trim();
+  }
+
   check();
-  const entry = resolve('scripts/release.mjs');
-  put('.tmp/push.json', { ref: 'refs/heads/main', before: init, after: setup });
-  const event = { GITHUB_REPOSITORY: repository, GITHUB_EVENT_NAME: 'push', GITHUB_SHA: setup,
-    GITHUB_EVENT_PATH: file('.tmp/push.json') };
-  assert.match(run('node', [entry], event), /Nothing to publish/);
-  assert.throws(() => run('node', [entry], { ...event, GITHUB_EVENT_NAME: 'workflow_dispatch' }));
-  assert.equal(versionMerge(root, init, setup), null);
+  assert.equal(selected(), '', 'empty setup');
+  const first = launch();
+  git('push', '-q', 'origin', 'main');
+  assert.equal(selected(), 'run=true');
   put('README.md', 'Internal change');
-  const internal = commit('Internal');
-  assert.equal(versionMerge(root, setup, internal), null);
-  const base = launch();
-  check();
-  assert.equal(versionMerge(root, internal, base), null);
+  const base = commit('Internal');
+  git('push', '-q', 'origin', 'main');
+  git('switch', '--detach', '-q', first);
+  assert.equal(selected(), '', 'stale preparation must not reset the rolling PR');
+  git('switch', '-q', 'main');
+  assert.equal(selected(), 'run=true');
+
   git('switch', '-qc', 'changeset-release/main');
-  run('npm', ['run', 'version-packages']);
+  run('bash', ['-ec', action.with['version-script']]);
   assert.equal(git('tag'), '');
-  assert.equal(git('remote'), '');
   assert(!existsSync(file(change)));
   for (const path of [manifest, 'package.json', 'package-lock.json']) {
     assert.equal(JSON.parse(read(path)).version, '1.0.0');
@@ -106,82 +117,51 @@ test('real Changesets in a SHA-256 repo, every step through a protected integrat
   assert.match(read('CHANGELOG.md'), /## 1\.0\.0\n\n### Major Changes\n\n- [a-f0-9]{7}: Launch review\./);
   const head = commit('Version');
   git('switch', '-q', 'main');
-  git('merge', '--no-ff', '-qm', 'Integration', head);
-  check('Generated by Changesets');
-  const merge = git('rev-parse', 'HEAD');
-  const candidate = versionMerge(root, base, merge);
-  assert.equal(candidate.version, '1.0.0');
-  assert.equal(candidate.notes, read('CHANGELOG.md').split('## 1.0.0\n')[1].trim());
-  const repo = { full_name: repository };
-  const pr = { number: 7, merged: true, merged_at: '2026-12-20T18:00:01Z', merge_commit_sha: merge,
-    base: { repo, ref: 'main' }, head: { repo, ref: 'changeset-release/main', sha: head } };
-  const generated = { sha: head, tree: { sha: candidate.tree }, parents: [{ sha: base }] };
-  assert.equal(bindPull(root, candidate, pr, generated).head, head);
-  assert.throws(() => bindPull(root, candidate, pr, { ...generated, tree: { sha: head } }));
-  assert.throws(() => bindPull(root, candidate, pr, { ...generated, parents: [{ sha: internal }] }));
-  assert.throws(() => bindPull(root, candidate, { ...pr, head: { ...pr.head, sha: base } }, generated));
-  assert.throws(() => bindPull(root, candidate, { ...pr, merge_commit_sha: head }, generated));
-  assert.throws(() => versionMerge(root, internal, merge));
-  assert.throws(() => versionMerge(root, base, head));
-  assert.equal(git('status', '--porcelain'), '');
-
-  for (const path of [skill + '/SKILL.md', '.github/workflows/ci.yml', 'scripts/sync-version.mjs',
-    '.changeset/config.json', 'package-lock.json', manifest, 'CHANGELOG.md']) {
-    git('switch', '--detach', '-q', merge);
-    put(path, path === manifest ? { ...JSON.parse(read(path)), description: 'Unreviewed' } : 'changed');
-    git('add', '-A');
-    git('commit', '-q', '--amend', '--no-edit');
-    const mixed = git('rev-parse', 'HEAD');
-    assert.throws(() => versionMerge(root, base, mixed), /Mixed merge/, path);
-  }
-});
-
-test('operator rehearsal after 31 days with a later workflow on main and a newer Latest', async t => {
-  const { root, git, run, put, commit, launch } = fixture(t);
-  const base = launch();
-  git('switch', '-qc', 'changeset-release/main');
-  run('npm', ['run', 'version-packages']);
-  const head = commit('Version');
-  git('switch', '-q', 'main');
   git('merge', '--no-ff', '-qm', 'Version merge', head);
   const merge = git('rev-parse', 'HEAD');
-  const tree = git('rev-parse', 'HEAD^{tree}');
-  put('.github/workflows/ci.yml', 'name: Later');
-  put('CHANGELOG.md', 'Unrelated later notes');
-  const later = commit('Later workflow');
-  // The operator has exhausted reruns and arranged exclusive access.
-  // Recover in an isolated checkout while leaving main on its newer revision.
-  git('switch', '-q', '--detach', merge);
-  const repo = { full_name: repository };
-  const pr = { number: 7, merged: true, merged_at: '2026-01-01T12:00:00Z', merge_commit_sha: merge,
-    base: { repo, ref: 'main' }, head: { repo, ref: 'changeset-release/main', sha: head } };
-  const target = bindPull(root, versionMerge(root, base, merge), pr,
-    { sha: head, tree: { sha: tree }, parents: [{ sha: base }] });
-  const releases = [{ tag_name: 'v1.0.1', immutable: true, published_at: '2026-01-02T12:00:00Z' }];
-  const writes = [];
-  const grant = { ...binding(target), state: 'active', authority: 'owner-release', merge };
-  const api = {
-    releases: async () => releases, tag: async () => writes[0]?.target_commitish ?? null,
-    latest: async () => 'v1.0.1', attested: async () => true,
-    setup: async () => [{ author: { login: 'danielbyon' }, authorAssociation: 'OWNER',
-      url: 'https://github.com/' + repository + '/issues/3#issuecomment-2',
-      body: 'Skills immutability: {"state":"active"}' }],
-    comments: async () => [{ author: { login: 'danielbyon' }, authorAssociation: 'OWNER',
-      url: 'https://github.com/' + repository + '/pull/7#issuecomment-1',
-      createdAt: '2026-02-01T12:00:00Z', body: 'Skills release: ' + JSON.stringify(grant) }],
-    create: async payload => {
-      writes.push(payload);
-      const result = { ...payload, id: 1, immutable: true, published_at: '2026-02-01T12:01:00Z' };
-      releases.push(result);
-      return result;
-    },
+  assert.throws(() => check('No external impact: internal.'), /version PR/);
+  check('Generated by Changesets', 'changeset-release/main');
+  put('README.md', 'Next internal change');
+  commit('Later');
+  git('push', '-q', 'origin', 'main');
+  assert.equal(selected(), '', 'unchanged version, even when the tag is missing');
+  git('switch', '--detach', '-q', merge);
+  assert.equal(selected(), 'run=true');
+
+  const tag = () => {
+    put('.tmp/events', '');
+    run('bash', ['-ec', action.with['publish-script']], { CHANGESETS_OUTPUT: file('.tmp/events') });
+    return read('.tmp/events').trim();
   };
-  await publish(api, target, { confirmed: true });
-  assert.equal(writes.length, 1);
-  assert.equal(writes[0].target_commitish, merge);
-  assert.match(writes[0].body, /Launch review/);
-  assert.equal(writes[0].make_latest, 'false');
-  assert.equal(git('rev-parse', 'main'), later);
+  git('remote', 'set-url', '--push', 'origin', file('.tmp/unavailable'));
+  assert.throws(tag, /failed to push|does not appear to be a git repository|Could not read/);
+  assert.equal(read('.tmp/events'), '', 'a failed push must not trigger release creation');
+  git('remote', 'set-url', '--push', 'origin', file('.tmp/origin'));
+  git('tag', '-d', 'v1.0.0'); // Simulate a fresh runner after the failed local attempt.
+  assert.deepEqual(JSON.parse(tag()), {
+    type: 'git-tag', tag: 'v1.0.0', packageName: 'danielbyon-skills',
+  });
+  assert.equal(git('rev-parse', 'v1.0.0^{commit}'), merge);
+  assert.equal(git('--git-dir=.tmp/origin', 'rev-parse', 'v1.0.0^{commit}'), merge);
+  assert.equal(tag(), '', 'a retry must not emit another release event');
+  assert.equal(git('tag'), 'v1.0.0');
+  git('tag', 'v1.0.0', '-f', base);
+  assert.throws(selected, /Conflicting tag/);
+  assert.equal(git('rev-parse', 'v1.0.0'), base);
+});
+
+test('package script edits require impact evidence even if a changeset is already pending', t => {
+  const { git, put, read, check, commit, launch } = fixture(t);
+  launch();
+  git('switch', '-qc', 'edit');
+  const pkg = JSON.parse(read('package.json'));
+  pkg.scripts.test += ' --test-reporter=spec';
+  put('package.json', pkg);
+  commit('Change test script');
+  git('switch', '-q', 'main');
+  git('merge', '--no-ff', '-qm', 'Integrate script change', 'edit');
+  assert.throws(() => check(''), /No external impact/);
+  check('No external impact: change test reporting.');
 });
 
 test('PR impact requires a new changeset or a reason, even with a pending changeset', t => {
@@ -229,51 +209,25 @@ test('reject broken catalog, names, links, unexplained resources and changesets'
   assert.throws(check, /resource/);
 });
 
-test('same PR suite, separate credentials, replaceable preparation and queued publication', () => {
-  const load = name => parse(readFileSync('.github/workflows/' + name + '.yml', 'utf8'));
-  const ci = load('ci');
+test('one Changesets job uses the built-in token and keeps ordinary PR checks', () => {
+  const ci = workflow('ci');
   assert.equal(ci.jobs.check.name, 'Skills CI');
   assert.deepEqual(ci.on.pull_request.branches, ['main']);
+  for (const event of ['opened', 'synchronize', 'reopened']) assert(ci.on.pull_request.types.includes(event));
   assert(!ci.on.pull_request.paths && !ci.jobs.check.if && !ci.jobs.check.steps.some(s => s.if));
   assert.deepEqual(ci.jobs.check.steps.filter(s => s.run).map(s => s.run),
     ['npm ci --ignore-scripts', 'npm run check', 'npm test']);
-  const workflow = load('release');
-  assert.deepEqual(workflow.on, { push: { branches: ['main'] } });
-  const { prepare, publish } = workflow.jobs;
-  assert(!workflow.concurrency && !publish.needs);
-  assert.equal(prepare.concurrency['cancel-in-progress'], '${{ github.run_attempt == 1 }}');
-  assert.notEqual(prepare.concurrency.group, publish.concurrency.group);
-  assert.equal(publish.concurrency.queue, 'max');
-  assert(!publish.concurrency['cancel-in-progress']);
-  assert.equal(workflow.permissions.contents, 'read');
-  assert.equal(publish.permissions.contents, 'write');
-  assert(!JSON.stringify(publish).includes('PRIVATE_KEY'));
-  const app = prepare.steps.find(s => s.id === 'app');
-  assert.deepEqual(Object.fromEntries(Object.entries(app.with).filter(([key]) => key.startsWith('permission-'))),
-    { 'permission-contents': 'write', 'permission-pull-requests': 'write' });
-  const action = prepare.steps.find(s => s.uses?.startsWith('changesets/action@'));
+  assert.deepEqual(release.on, { push: { branches: ['main'] } });
+  assert.deepEqual(Object.keys(release.jobs), ['release']);
+  assert.equal(release.concurrency.queue, 'max');
+  assert(!release.concurrency['cancel-in-progress']);
+  assert.deepEqual(release.jobs.release.permissions, { contents: 'write', 'pull-requests': 'write' });
+  assert(!JSON.stringify(release).includes('secrets.'));
   assert.match(action.uses, /@[a-f0-9]{40}$/);
-  assert.match(action.with['github-token'], /steps.app.outputs.token/);
+  assert.equal(action.if, "steps.select.outputs.run == 'true'");
+  assert(!('github-token' in action.with));
   assert.equal(action.with['version-script'], 'npm run version-packages');
-  assert(!('publish-script' in action.with));
-  assert.equal(action.with['push-git-tags'], false);
-  assert.equal(action.with['create-github-releases'], false);
-});
-
-test('a retry of A after B cannot reset the rolling PR or retarget publication', t => {
-  const { root, setup, launch, file, read } = fixture(t);
-  const { prepare, publish } = parse(readFileSync('.github/workflows/release.yml', 'utf8')).jobs;
-  assert.equal(prepare.steps[0].with.ref, 'refs/heads/main');
-  assert.equal(publish.steps[0].with.ref, undefined);
-  const gate = prepare.steps.find(s => s.id === 'pending').run;
-  const current = launch();
-  const output = file('output');
-  writeFileSync(output, '');
-  const check = sha => execFileSync('bash', ['-eo', 'pipefail', '-c', gate], {
-    cwd: root, env: { PATH: process.env.PATH, GITHUB_SHA: sha, GITHUB_OUTPUT: output },
-  });
-  check(setup);
-  assert.equal(read('output'), '');
-  check(current);
-  assert.equal(read('output'), 'prepare=true\n');
+  assert.equal(action.with['publish-script'], 'bash scripts/tag.sh');
+  assert.notEqual(action.with['push-git-tags'], false);
+  assert.notEqual(action.with['create-github-releases'], false);
 });
