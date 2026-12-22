@@ -1,0 +1,20 @@
+{
+  "name": "danielbyon-skills",
+  "interface": {
+    "displayName": "Daniel Byon’s Skills"
+  },
+  "plugins": [
+    {
+      "name": "danielbyon-skills",
+      "source": {
+        "source": "local",
+        "path": "./plugins/danielbyon-skills"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}
