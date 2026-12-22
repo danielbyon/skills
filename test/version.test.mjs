@@ -144,6 +144,12 @@ test('only a version merge tags the private root, even if main advances before t
   git('switch', '--detach', '-q', merge);
   assert.equal(selected(), 'run=true');
 
+  // A newer publication can finish while this retry is waiting in the queue.
+  git('tag', '-a', 'v1.0.1', 'main', '-m', 'Newer release');
+  assert.throws(selected, /Newer version tag/);
+  assert.equal(read('.tmp/output'), '');
+  git('tag', '-d', 'v1.0.1');
+
   const tag = () => {
     put('.tmp/events', '');
     run('bash', ['-ec', action.with['publish-script']], { CHANGESETS_OUTPUT: file('.tmp/events') });
@@ -159,6 +165,7 @@ test('only a version merge tags the private root, even if main advances before t
   });
   assert.equal(git('rev-parse', 'v1.0.0^{commit}'), merge);
   assert.equal(git('--git-dir=.tmp/origin', 'rev-parse', 'v1.0.0^{commit}'), merge);
+  assert.equal(selected(), '', 'an existing correct tag needs no automatic publication');
   assert.equal(tag(), '', 'a retry must not emit another release event');
   assert.equal(git('tag'), 'v1.0.0');
   git('tag', 'v1.0.0', '-f', base);
@@ -221,6 +228,20 @@ test('package script edits require impact evidence even if a changeset is alread
   check('No external impact: change test reporting.');
 });
 
+test('lockfile-only dependency edits require impact evidence', t => {
+  const { git, put, read, check, commit, launch } = fixture(t);
+  launch();
+  git('switch', '-qc', 'dependency');
+  const lock = JSON.parse(read('package-lock.json'));
+  lock.packages['node_modules/@changesets/cli'].resolved = '../../node_modules/./@changesets/cli';
+  put('package-lock.json', lock);
+  commit('Change only the dependency resolution');
+  git('switch', '-q', 'main');
+  git('merge', '--no-ff', '-qm', 'Integrate lockfile change', 'dependency');
+  assert.throws(() => check(''), /No external impact/);
+  check('No external impact: normalize the local CLI path.');
+});
+
 test('PR impact requires a new changeset or a reason, even with a pending changeset', t => {
   const { git, put, check, commit, launch } = fixture(t);
   git('switch', '-qc', 'pilot');
@@ -275,6 +296,7 @@ test('one Changesets job uses the built-in token and keeps ordinary PR checks', 
   assert.deepEqual(ci.jobs.check.steps.filter(s => s.run).map(s => s.id ?? s.run),
     ['version', 'npm ci --ignore-scripts', 'npm run check', 'npm test']);
   assert.deepEqual(release.on, { push: { branches: ['main'] } });
+  assert.equal(release.jobs.release.steps[0].with['fetch-depth'], 0);
   assert.deepEqual(Object.keys(release.jobs), ['release']);
   assert.equal(release.concurrency.queue, 'max');
   assert(!release.concurrency['cancel-in-progress']);

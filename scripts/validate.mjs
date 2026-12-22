@@ -126,10 +126,14 @@ function checkImpact({ base, body }, changes) {
   const prior = path => JSON.parse(git('show', base + ':' + path));
   if (changes.some(c => added.has('.changeset/' + c.id + '.md'))) return;
 
-  // Changesets updates both versions. Script or other metadata edits still need review.
+  // Exempt only the root version fields written by Changesets and sync-version.
   const relevant = diff().some(path => {
-    if (path === manifest || path === 'package.json') {
-      return added.has(path) || !isDeepStrictEqual({ ...prior(path), version: pkg.version }, json(path));
+    if (path === manifest || path === 'package.json' || path === 'package-lock.json') {
+      if (added.has(path)) return true;
+      const expected = prior(path);
+      expected.version = pkg.version;
+      if (path === 'package-lock.json') expected.packages[''].version = pkg.version;
+      return !isDeepStrictEqual(expected, json(path));
     }
     return /^(plugins\/|\.agents\/|docs\/|\.github\/workflows\/|scripts\/|\.changeset\/config\.json$|AGENTS\.md$|README\.md$)/.test(path);
   });
