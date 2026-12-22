@@ -1,0 +1,16 @@
+{
+  "name": "danielbyon-skills",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "check": "node scripts/validate.mjs",
+    "test": "node --test test/*.test.mjs",
+    "version-packages": "changeset version && node scripts/sync-version.mjs"
+  },
+  "devDependencies": {
+    "@changesets/cli": "3.2.0",
+    "@changesets/read": "1.1.0",
+    "marked": "18.4.2",
+    "yaml": "2.9.1"
+  }
+}

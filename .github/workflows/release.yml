@@ -1,0 +1,73 @@
+name: Skills releases
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: prepare-skills
+      cancel-in-progress: ${{ github.run_attempt == 1 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # A rerun must see the live branch, not a remote ref reset to the old event.
+          ref: refs/heads/main
+          fetch-depth: 0
+          persist-credentials: false
+      - id: pending
+        run: |
+          if [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] && compgen -G '.changeset/*.md' >/dev/null; then
+            echo 'prepare=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.pending.outputs.prepare == 'true'
+        with:
+          node-version: 24
+      - if: steps.pending.outputs.prepare == 'true'
+        run: npm ci --ignore-scripts
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        if: steps.pending.outputs.prepare == 'true'
+        id: app
+        with:
+          client-id: ${{ vars.SKILLS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.SKILLS_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - uses: changesets/action@8e7ff653316c02f4d48119ea3c54515d9625d65a # v2.2.0
+        if: steps.pending.outputs.prepare == 'true'
+        with:
+          github-token: ${{ steps.app.outputs.token }}
+          version-script: npm run version-packages
+          push-with-git-cli: true
+          create-github-releases: false
+          push-git-tags: false
+          pr-title: Version Skills
+
+  publish:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-skills
+      queue: max
+    permissions:
+      contents: write
+      pull-requests: read
+      issues: read
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci --ignore-scripts
+      - run: node scripts/release.mjs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMMUTABLE_RELEASES_CONFIRMED: ${{ vars.SKILLS_IMMUTABLE_RELEASES_CONFIRMED }}
