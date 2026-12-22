@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readChangesets } from '@changesets/read';
@@ -119,35 +119,11 @@ async function validateChangesets() {
   return changes;
 }
 
-// The version merge publishes automatically. Compare the complete merge result
-// in required CI, while a mismatch can still block that merge.
-function checkVersionTree(base) {
-  mkdirSync('.tmp', { recursive: true });
-  const dir = mkdtempSync(resolve('.tmp/version-'));
-  git('worktree', 'add', '--quiet', '--detach', dir, base);
-  try {
-    execFileSync('npm', ['run', 'version-packages'], {
-      cwd: dir, env: { PATH: process.env.PATH, HOME: process.env.HOME, npm_config_offline: 'true' },
-    });
-    git('-C', dir, 'add', '-A');
-    assert.equal(git('rev-parse', 'HEAD^{tree}'), git('-C', dir, 'write-tree'),
-      'Version PR differs from expected Changesets output');
-  } finally {
-    git('worktree', 'remove', '--force', dir);
-  }
-}
-
-function checkImpact({ base, body, head }, changes) {
+function checkImpact({ base, body }, changes) {
   const diff = (...opts) => git('diff', '--name-only', '--no-renames', '-z', ...opts, base, 'HEAD')
     .split('\0').filter(Boolean);
   const added = new Set(diff('--diff-filter=A'));
   const prior = path => JSON.parse(git('show', base + ':' + path));
-  const before = added.has('package.json') ? '0.0.0' : prior('package.json').version;
-  if (pkg.version !== before) {
-    assert.equal(head.ref, 'changeset-release/main', 'Only the version PR may change the version');
-    if (before === '0.0.0') assert.equal(pkg.version, '1.0.0');
-    checkVersionTree(base);
-  }
   if (changes.some(c => added.has('.changeset/' + c.id + '.md'))) return;
 
   // Changesets updates both versions. Script or other metadata edits still need review.
@@ -181,6 +157,6 @@ if (process.env.GITHUB_EVENT_NAME === 'pull_request') {
   const pr = json(process.env.GITHUB_EVENT_PATH).pull_request;
   assert.equal(git('rev-parse', 'HEAD^1').trim(), pr.base.sha, 'Check the current PR merge base');
   assert.equal(git('rev-parse', 'HEAD^2').trim(), pr.head.sha, 'Check the current PR head');
-  checkImpact({ base: pr.base.sha, body: pr.body, head: pr.head }, changes);
+  checkImpact({ base: pr.base.sha, body: pr.body }, changes);
 }
 console.log('Validated package, marketplace, skill resources and changesets.');

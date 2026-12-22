@@ -19,6 +19,21 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
+      - name: Verify version changes from protected main
+        id: version
+        shell: bash
+        run: |
+          base=$(git rev-parse HEAD^1)
+          if ! git cat-file -e "$base:package.json" 2>/dev/null; then
+            # The setup PR introduces the unpublished package.
+            [[ "$(jq -er .version package.json)" == 0.0.0 ]] ||
+              { echo "Setup must start at 0.0.0" >&2; exit 1; }
+            exit 0
+          fi
+          dir=$(mktemp -d "$RUNNER_TEMP/skills-base-XXXXXX")
+          git worktree add --quiet --detach "$dir" "$base"
+          trap 'git worktree remove --force "$dir"' EXIT
+          (cd "$dir" && bash scripts/check-version.sh)
       - run: npm ci --ignore-scripts
       - run: npm run check
       - run: npm test

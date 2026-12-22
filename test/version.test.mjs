@@ -43,8 +43,12 @@ function fixture(t) {
     if (body === undefined) return run('node', ['scripts/validate.mjs']);
     const pr = { base: { sha: git('rev-parse', 'HEAD^1') },
       head: { ref, sha: git('rev-parse', 'HEAD^2') }, body };
+    const version = workflow('ci').jobs.check.steps.find(step => step.id === 'version');
+    run('bash', ['-eo', 'pipefail', '-c', version.run], {
+      GITHUB_SHA: git('rev-parse', 'HEAD'), GITHUB_HEAD_REF: ref, RUNNER_TEMP: dirname(root),
+    });
     put('.tmp/event.json', { pull_request: pr });
-    return run('node', ['scripts/validate.mjs'], {
+    return run('npm', ['run', 'check'], {
       GITHUB_EVENT_NAME: 'pull_request', GITHUB_EVENT_PATH: file('.tmp/event.json'),
     });
   }
@@ -54,15 +58,15 @@ function fixture(t) {
   put('.github/workflows/ci.yml', 'name: Original');
   put('.gitignore', '/.tmp/\n/node_modules/\n');
   commit('Initial');
-  for (const path of ['scripts/validate.mjs', 'scripts/sync-version.mjs', 'scripts/tag.sh', '.changeset/config.json']) {
+  for (const path of ['scripts/validate.mjs', 'scripts/check-version.sh', 'scripts/sync-version.mjs',
+    'scripts/tag.sh', '.changeset/config.json']) {
     put(path, readFileSync(path, 'utf8'));
   }
-  for (const path of ['package.json', 'package-lock.json', manifest]) {
-    const data = JSON.parse(readFileSync(path));
-    data.version = '0.0.0';
-    if (data.packages) data.packages[''].version = '0.0.0';
-    put(path, data);
-  }
+  // Both worktrees are siblings under .tmp. Install the real CLI offline from the checkout.
+  put('package.json', { ...JSON.parse(readFileSync('package.json')), version: '0.0.0',
+    devDependencies: { '@changesets/cli': 'file:../../node_modules/@changesets/cli' } });
+  run('npm', ['install', '--package-lock-only', '--ignore-scripts']);
+  put(manifest, { ...JSON.parse(readFileSync(manifest)), version: '0.0.0' });
   put(catalog, { ...marketplace, plugins: [] });
   commit('Setup');
   function launch() {
@@ -79,6 +83,18 @@ function fixture(t) {
 const workflow = name => parse(readFileSync('.github/workflows/' + name + '.yml', 'utf8'));
 const release = workflow('release');
 const action = release.jobs.release?.steps.find(s => s.uses?.startsWith('changesets/action@'));
+
+test('only unpublished setup can land before main has a version check', t => {
+  const { git, check, put, read } = fixture(t);
+  const setup = git('rev-parse', 'HEAD');
+  git('switch', '-q', '--detach', 'HEAD^1');
+  git('merge', '--no-ff', '-qm', 'Merge setup', setup);
+  const verify = () => check('No external impact: unpublished setup.');
+  verify();
+  put('package.json', { ...JSON.parse(read('package.json')), version: '1.0.0' });
+  git('commit', '-qa', '--amend', '--no-edit');
+  assert.throws(verify, /Setup must start at 0.0.0/);
+});
 
 test('only a version merge tags the private root, even if main advances before the run', t => {
   const { git, run, file, put, read, commit, check, launch } = fixture(t);
@@ -168,12 +184,22 @@ test('a version PR must match the Changesets result from the protected base', t 
 
   // Neither a consistent but incorrect version nor unrelated work can ride the merge.
   const merge = git('rev-parse', 'HEAD');
-  for (const variant of ['wrong bump', 'mixed']) {
+  for (const variant of ['wrong bump', 'mixed', 'skipped validator', 'changed CLI']) {
     git('switch', '-q', '--detach', merge);
-    if (variant === 'wrong bump') {
-      put('package.json', { ...JSON.parse(read('package.json')), version: '9.0.0' });
+    const pkg = JSON.parse(read('package.json'));
+    if (variant === 'wrong bump' || variant === 'skipped validator') {
+      if (variant === 'skipped validator') {
+        pkg.scripts.check = 'node --check scripts/validate.mjs';
+        put('scripts/check-version.sh', 'exit 0\n');
+      }
+      put('package.json', { ...pkg, version: '9.0.0' });
       run('node', ['scripts/sync-version.mjs']);
       put('CHANGELOG.md', read('CHANGELOG.md').replace('## 1.0.1', '## 9.0.0'));
+    } else if (variant === 'changed CLI') {
+      const lock = JSON.parse(read('package-lock.json'));
+      pkg.devDependencies['@changesets/cli'] = lock.packages[''].devDependencies['@changesets/cli'] = '3.1.0';
+      put('package.json', pkg);
+      put('package-lock.json', lock);
     } else put('README.md', 'Unrelated edit');
     git('add', '-A');
     git('commit', '-q', '--amend', '--no-edit');
@@ -246,8 +272,8 @@ test('one Changesets job uses the built-in token and keeps ordinary PR checks', 
   assert.deepEqual(ci.on.pull_request.branches, ['main']);
   for (const event of ['opened', 'synchronize', 'reopened']) assert(ci.on.pull_request.types.includes(event));
   assert(!ci.on.pull_request.paths && !ci.jobs.check.if && !ci.jobs.check.steps.some(s => s.if));
-  assert.deepEqual(ci.jobs.check.steps.filter(s => s.run).map(s => s.run),
-    ['npm ci --ignore-scripts', 'npm run check', 'npm test']);
+  assert.deepEqual(ci.jobs.check.steps.filter(s => s.run).map(s => s.id ?? s.run),
+    ['version', 'npm ci --ignore-scripts', 'npm run check', 'npm test']);
   assert.deepEqual(release.on, { push: { branches: ['main'] } });
   assert.deepEqual(Object.keys(release.jobs), ['release']);
   assert.equal(release.concurrency.queue, 'max');
