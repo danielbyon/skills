@@ -150,6 +150,37 @@ test('only a version merge tags the private root, even if main advances before t
   assert.equal(git('rev-parse', 'v1.0.0'), base);
 });
 
+test('a version PR must match the Changesets result from the protected base', t => {
+  const { git, run, read, put, commit, check, launch } = fixture(t);
+  launch();
+  run('npm', ['run', 'version-packages']);
+  commit('Release 1.0.0');
+  put('.changeset/fix.md', major.replace('major', 'patch').replace('Launch review.', 'Correct a typo.'));
+  commit('Add patch');
+  git('switch', '-qc', 'changeset-release/main');
+  run('npm', ['run', 'version-packages']);
+  assert.equal(JSON.parse(read('package.json')).version, '1.0.1');
+  const head = commit('Version');
+  git('switch', '-q', 'main');
+  git('merge', '--no-ff', '-qm', 'Version merge', head);
+  const verify = () => check('No external impact: generated.', 'changeset-release/main');
+  verify();
+
+  // Neither a consistent but incorrect version nor unrelated work can ride the merge.
+  const merge = git('rev-parse', 'HEAD');
+  for (const variant of ['wrong bump', 'mixed']) {
+    git('switch', '-q', '--detach', merge);
+    if (variant === 'wrong bump') {
+      put('package.json', { ...JSON.parse(read('package.json')), version: '9.0.0' });
+      run('node', ['scripts/sync-version.mjs']);
+      put('CHANGELOG.md', read('CHANGELOG.md').replace('## 1.0.1', '## 9.0.0'));
+    } else put('README.md', 'Unrelated edit');
+    git('add', '-A');
+    git('commit', '-q', '--amend', '--no-edit');
+    assert.throws(verify, /expected Changesets output/, variant);
+  }
+});
+
 test('package script edits require impact evidence even if a changeset is already pending', t => {
   const { git, put, read, check, commit, launch } = fixture(t);
   launch();

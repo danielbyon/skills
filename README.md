@@ -31,7 +31,7 @@ For relevant internal work without a new changeset, include a line such as `No e
 A push to protected `main` with pending changesets opens or updates **Version Skills**. Changesets calculates the version and changelog. The sync script updates the plugin manifest and lockfile. Make corrections in ordinary PRs because Changesets replaces the contents of `changeset-release/main`.
 
 1. On creation and each update, select **Approve workflows to run** [when GitHub prompts](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs). This starts the same required CI as every other PR. It grants no merge approval.
-2. Review the full diff against current main. Verify the consumed changesets, version, changelog, manifest and lockfile. Stop for any release hold, stale base, failed check or unrelated change. Recheck the current head before merging.
+2. Skills CI regenerates the expected version from the protected base and compares the entire merge tree. Review the full diff against current main. Verify the consumed changesets, version, changelog, manifest and lockfile. Stop for any release hold, stale base, failed check or unrelated change. Recheck the current head before merging.
 3. **Merging the version PR authorizes immediate publication.** Changesets runs `git-tag` on that merge, pushes the tag and creates the GitHub release from the changelog. No separate comment or approval follows. The private package never goes to npm. Setup and unchanged-version pushes cannot publish a missing release.
 
 ## 4. Verify or recover

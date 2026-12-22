@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join, relative, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readChangesets } from '@changesets/read';
@@ -119,6 +119,24 @@ async function validateChangesets() {
   return changes;
 }
 
+// The version merge publishes automatically. Compare the complete merge result
+// in required CI, while a mismatch can still block that merge.
+function checkVersionTree(base) {
+  mkdirSync('.tmp', { recursive: true });
+  const dir = mkdtempSync(resolve('.tmp/version-'));
+  git('worktree', 'add', '--quiet', '--detach', dir, base);
+  try {
+    execFileSync('npm', ['run', 'version-packages'], {
+      cwd: dir, env: { PATH: process.env.PATH, HOME: process.env.HOME, npm_config_offline: 'true' },
+    });
+    git('-C', dir, 'add', '-A');
+    assert.equal(git('rev-parse', 'HEAD^{tree}'), git('-C', dir, 'write-tree'),
+      'Version PR differs from expected Changesets output');
+  } finally {
+    git('worktree', 'remove', '--force', dir);
+  }
+}
+
 function checkImpact({ base, body, head }, changes) {
   const diff = (...opts) => git('diff', '--name-only', '--no-renames', '-z', ...opts, base, 'HEAD')
     .split('\0').filter(Boolean);
@@ -127,10 +145,8 @@ function checkImpact({ base, body, head }, changes) {
   const before = added.has('package.json') ? '0.0.0' : prior('package.json').version;
   if (pkg.version !== before) {
     assert.equal(head.ref, 'changeset-release/main', 'Only the version PR may change the version');
-    assert(!changes.length && diff('--diff-filter=D').some(path => /^\.changeset\/.+\.md$/.test(path)),
-      'The version PR must consume the pending changesets');
-    assert(diff().includes('CHANGELOG.md'), 'Missing generated changelog');
     if (before === '0.0.0') assert.equal(pkg.version, '1.0.0');
+    checkVersionTree(base);
   }
   if (changes.some(c => added.has('.changeset/' + c.id + '.md'))) return;
 
