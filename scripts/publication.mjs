@@ -28,9 +28,18 @@ async function inspect(api, target) {
       assert.equal(release.target_commitish, merge, 'Conflicting release target');
     }
   }
-  const newest = releases.filter(r => !r.draft && !r.prerelease && stable.test(r.tag_name))
-    .reduce((best, r) => newer(r.tag_name, best) ? r.tag_name : best, tag);
-  return { commit, release, newest };
+  const stableTags = releases.filter(r => !r.draft && !r.prerelease && stable.test(r.tag_name))
+    .map(r => r.tag_name);
+  return { commit, release, stableTags };
+}
+
+async function expectedLatest(api, tag, stableTags) {
+  const latest = await api.latest();
+  assert(latest ? stableTags.includes(latest) : !stableTags.length, 'Missing or inconsistent Latest');
+  // A higher version makes this a backfill. GitHub can designate any newer stable release.
+  if (latest === tag || !stableTags.some(other => newer(other, tag))) return tag;
+  assert(newer(latest, tag), 'Resolve Latest before backfill');
+  return latest;
 }
 
 async function verify(api, target, latest, id, sleep) {
@@ -48,10 +57,11 @@ async function verify(api, target, latest, id, sleep) {
 
 export async function publish(api, target, { confirmed, sleep = wait } = {}) {
   if (!target) return { status: 'No version change' };
-  const { release, newest } = await inspect(api, target);
+  const { release, stableTags } = await inspect(api, target);
+  const latest = await expectedLatest(api, target.tag, stableTags);
   if (release) {
     // Never try to repair or republish an existing release, even after withdrawal.
-    const verified = await verify(api, target, newest, release.id, sleep);
+    const verified = await verify(api, target, latest, release.id, sleep);
     let authority;
     try {
       authority = await authorize(api, target);
@@ -61,11 +71,9 @@ export async function publish(api, target, { confirmed, sleep = wait } = {}) {
     return { status: 'Verified existing release (read-only)', authority, ...verified };
   }
   assert(confirmed, 'Administrator must confirm immutable releases first');
-  const backfill = newest !== target.tag;
-  if (backfill) assert.equal(await api.latest(), newest, 'Resolve Latest before backfill');
   const payload = {
     tag_name: target.tag, name: target.tag, target_commitish: target.merge, body: target.notes,
-    draft: false, prerelease: false, make_latest: backfill ? 'false' : 'true',
+    draft: false, prerelease: false, make_latest: latest === target.tag ? 'true' : 'false',
   };
   // The native create operation covers both an absent and an exact existing tag.
   // This is the only write. Never retry it after an ambiguous response.
@@ -83,7 +91,7 @@ export async function publish(api, target, { confirmed, sleep = wait } = {}) {
   }
   assert(created.id && created.tag_name === target.tag, 'Unexpected creation response');
   console.log('Published ' + target.tag + ' as release ' + created.id + '. Verification pending.');
-  const verified = await verify(api, target, newest, created.id, sleep);
+  const verified = await verify(api, target, latest, created.id, sleep);
   // Flag an instruction withdrawn while the operation was in flight. Do not undo it.
   try {
     await authorize(api, target);

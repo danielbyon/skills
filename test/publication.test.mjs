@@ -20,15 +20,20 @@ const record = (data, kind = 'release') => ({
 });
 const decision = (overrides = {}, release = target) =>
   record({ ...binding(release), state: 'active', authority: 'owner-release', ...overrides });
+const confirmation = (state = 'active') => ({
+  ...record({ state }, 'immutability'),
+  url: 'https://github.com/' + repository + '/issues/3#issuecomment-8',
+});
 
 function remote() {
-  const state = { writes: [], comments: [decision()], tags: {}, releases: [], latest: null };
+  const state = { writes: [], comments: [decision()], setup: [confirmation()], tags: {}, releases: [], latest: null };
   const api = {
     tag: async tag => state.tags[tag] ?? null,
     releases: async () => state.releases,
     latest: async () => state.latest,
     attested: async () => true,
     comments: async () => state.comments,
+    setup: async () => state.setup,
     mandate: async () => state.mandate,
     async create(payload) {
       state.writes.push(payload);
@@ -78,6 +83,7 @@ test('stale identities, shared-account integration, duplicate, held and edited r
     [{ ...normal, lastEditedAt: normal.createdAt, editor: { login: 'other' } }],
     [{ ...normal, body: normal.body.replace('{', '{"state":"revoked",') }],
     [normal, { ...normal, body: 'Skills release: malformed' }],
+    [normal, { ...normal, author: null }], [normal, { ...normal, authorAssociation: 'NONE' }],
   ]) {
     state.comments = comments;
     await assert.rejects(publish(api, target, options));
@@ -85,6 +91,48 @@ test('stale identities, shared-account integration, duplicate, held and edited r
   api.comments = async () => { throw new Error('offline'); };
   await assert.rejects(publish(api, target, options), /offline/);
   assert.deepEqual(state.writes, []);
+});
+
+test('a non-Owner quoting a decision cannot grant or veto publication', async () => {
+  const { api, state } = remote();
+  const bot = { ...decision(), author: { login: 'review[bot]' }, authorAssociation: 'NONE' };
+  state.comments = [bot];
+  await assert.rejects(publish(api, target, options), /pending/);
+  state.comments.push(decision({ state: 'hold' }));
+  await assert.rejects(publish(api, target, options), /hold/);
+  state.comments = [decision(), { ...bot, body: 'Example:\nSkills release: {}' }];
+  await publish(api, target, options);
+  assert.equal(state.writes.length, 1);
+});
+
+test('a queued confirmation cannot override missing, withdrawn or ambiguous live setup', async () => {
+  const { api, state } = remote();
+  for (const setup of [
+    [], [confirmation('hold')], [confirmation('revoked')], [confirmation(), confirmation('hold')],
+    [{ ...confirmation(), isMinimized: true }], [{ ...confirmation(), author: { login: 'other' } }],
+    [{ ...confirmation(), editor: { login: 'other' }, lastEditedAt: target.mergedAt }],
+    [{ ...confirmation(), body: 'Skills immutability: {}' }],
+  ]) {
+    state.setup = setup;
+    await assert.rejects(publish(api, target, options));
+  }
+  api.setup = async () => { throw new Error('setup offline'); };
+  await assert.rejects(publish(api, target, options), /setup offline/);
+  assert.equal(state.writes.length, 0);
+});
+
+test('withdrawal during creation requires reconciliation and still permits read-only verification', async () => {
+  const { api, state } = remote();
+  const create = api.create;
+  api.create = async payload => {
+    state.setup = [confirmation('hold')];
+    return create(payload);
+  };
+  await assert.rejects(publish(api, target, options), /Reconcile now/);
+  const result = await publish(api, target, { confirmed: false, sleep: options.sleep });
+  assert.match(result.status, /read-only/);
+  assert.match(result.authority, /hold/);
+  assert.equal(state.writes.length, 1);
 });
 
 test('check the live release mandate, expiry and scope on each attempt', async () => {
@@ -170,6 +218,44 @@ test('queued version pushes around internal changes, existing tag and backfill k
   assert.equal(state.latest, later.tag);
 });
 
+test('backfill and read-only verification preserve the designated newer Latest below the maximum', async () => {
+  const { api, state } = remote();
+  const older = { ...target, version: '1.4.0', tag: 'v1.4.0' };
+  state.comments = [decision({}, older)];
+  state.releases = ['v2.0.0', 'v1.5.0'].map(tag_name => ({ tag_name, published_at: target.mergedAt }));
+  state.latest = 'v1.5.0';
+  for (const attempt of [1, 2]) {
+    const result = await publish(api, older, options);
+    assert.equal(result.latest, 'v1.5.0');
+    assert.equal(state.writes.length, 1, 'attempt ' + attempt);
+  }
+  assert.equal(state.writes[0].make_latest, 'false');
+  assert.equal(state.latest, 'v1.5.0');
+  // The designated Latest also remains verifiable when a higher stable tag exists.
+  state.latest = older.tag;
+  assert.equal((await publish(api, older, options)).latest, older.tag);
+  assert.equal(state.writes.length, 1);
+});
+
+test('ambiguous Latest blocks backfill and a changed designation after creation fails verification', async () => {
+  const { api, state } = remote();
+  state.releases = ['v2.0.0', 'v1.5.0', 'v0.9.0'].map(tag_name => ({ tag_name, published_at: target.mergedAt }));
+  for (const latest of [null, 'v3.0.0', 'v0.9.0', 'nightly']) {
+    state.latest = latest;
+    await assert.rejects(publish(api, target, options), /Latest/);
+  }
+  assert.equal(state.writes.length, 0);
+  state.latest = 'v1.5.0';
+  const create = api.create;
+  api.create = async payload => {
+    const release = await create(payload);
+    state.latest = 'v2.0.0';
+    return release;
+  };
+  await assert.rejects(publish(api, target, options), /unverified/);
+  assert.equal(state.writes.length, 1);
+});
+
 test('a later workflow edit cannot redirect the original release or automatically escalate its token', async () => {
   const { api, state } = remote();
   api.create = async payload => {
@@ -187,11 +273,13 @@ test('GitHub adapter reads all pages, peels annotated tags and verifies through 
     const path = new URL(url).pathname;
     assert.equal(args.headers.Authorization, 'Bearer fixture');
     if (path === '/graphql') {
-      const { variables } = JSON.parse(args.body);
+      const { variables, query } = JSON.parse(args.body);
       if (variables.id) return Response.json({ data: { node: { id: variables.id } } });
+      if (variables.number === 3) assert.match(query, /issue\(number:/);
+      else assert.match(query, /pullRequest\(number:/);
       const comments = { nodes: [variables.after || 'first'],
         pageInfo: { hasNextPage: !variables.after, endCursor: 'second' } };
-      return Response.json({ data: { repository: { pullRequest: { comments } } } });
+      return Response.json({ data: { repository: { subject: { comments } } } });
     }
     if (path.includes('/git/ref/tags/')) {
       return Response.json({ ref: 'refs/tags/v1.0.0', object: { type: 'tag', sha: sha('a') } });
@@ -216,6 +304,7 @@ test('GitHub adapter reads all pages, peels annotated tags and verifies through 
   delayed = false;
   assert.equal(await api.attested(target.tag), true);
   assert.deepEqual(await api.comments(12), ['first', 'second']);
+  assert.deepEqual(await api.setup(), ['first', 'second']);
   assert.deepEqual(await api.mandate('node-id'), { id: 'node-id' });
   assert.deepEqual(await api.create({ name: 'fixture' }), { name: 'fixture' });
   const failure = status => github('fixture', async () => new Response(null, { status }));

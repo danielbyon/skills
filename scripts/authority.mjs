@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict';
 import { repository } from './version-merge.mjs';
 
+function ownerComment(comments, kind) {
+  const prefix = new RegExp('^\\s*Skills ' + kind + '\\s*:', 'im');
+  const candidates = comments.filter(c => {
+    if (!prefix.test(c.body)) return false;
+    assert(c.author?.login, 'Unreadable record author');
+    if (c.author.login !== 'danielbyon') return false;
+    assert.equal(c.authorAssociation, 'OWNER', 'Unverified Owner association');
+    return true;
+  });
+  assert.equal(candidates.length, 1, 'Publication pending. Expected exactly one Owner ' + kind + ' record');
+  return candidates[0];
+}
+
 function liveRecord(comment, kind) {
   assert(comment?.author?.login === 'danielbyon' && comment.authorAssociation === 'OWNER',
     'Expected an authenticated owner record');
@@ -37,10 +50,10 @@ export function binding({ pr, base, head, version, tree, scope }) {
 // The authenticated account is shared. Only the operator can attest to the
 // underlying instruction. The decision is also the live hold/revocation record.
 export async function authorize(api, target, now = Date.now) {
-  const comments = await api.comments(target.pr);
-  const candidates = comments.filter(c => /^\s*Skills release\s*:/im.test(c.body));
-  assert.equal(candidates.length, 1, 'Publication pending. Expected exactly one release decision');
-  const [comment] = candidates;
+  // A queued job can still carry the old setup variable after a withdrawal.
+  const [comments, setup] = await Promise.all([api.comments(target.pr), api.setup()]);
+  assert.deepEqual(liveRecord(ownerComment(setup, 'immutability'), 'immutability'), { state: 'active' });
+  const comment = ownerComment(comments, 'release');
   const decision = liveRecord(comment, 'release');
   let timestamp = decisionTime(comment);
   const expected = { ...binding(target), state: 'active', authority: decision.authority };

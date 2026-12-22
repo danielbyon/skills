@@ -157,12 +157,15 @@ test('operator rehearsal after 31 days with a later workflow on main and a newer
     base: { repo, ref: 'main' }, head: { repo, ref: 'changeset-release/main', sha: head } };
   const target = bindPull(root, versionMerge(root, base, merge), pr,
     { sha: head, tree: { sha: tree }, parents: [{ sha: base }] });
-  const releases = [{ tag_name: 'v1.0.1', immutable: true }];
+  const releases = [{ tag_name: 'v1.0.1', immutable: true, published_at: '2026-01-02T12:00:00Z' }];
   const writes = [];
   const grant = { ...binding(target), state: 'active', authority: 'owner-release', merge };
   const api = {
     releases: async () => releases, tag: async () => writes[0]?.target_commitish ?? null,
     latest: async () => 'v1.0.1', attested: async () => true,
+    setup: async () => [{ author: { login: 'danielbyon' }, authorAssociation: 'OWNER',
+      url: 'https://github.com/' + repository + '/issues/3#issuecomment-2',
+      body: 'Skills immutability: {"state":"active"}' }],
     comments: async () => [{ author: { login: 'danielbyon' }, authorAssociation: 'OWNER',
       url: 'https://github.com/' + repository + '/pull/7#issuecomment-1',
       createdAt: '2026-02-01T12:00:00Z', body: 'Skills release: ' + JSON.stringify(grant) }],
@@ -245,6 +248,9 @@ test('same PR suite, separate credentials, replaceable preparation and queued pu
   assert.equal(workflow.permissions.contents, 'read');
   assert.equal(publish.permissions.contents, 'write');
   assert(!JSON.stringify(publish).includes('PRIVATE_KEY'));
+  const app = prepare.steps.find(s => s.id === 'app');
+  assert.deepEqual(Object.fromEntries(Object.entries(app.with).filter(([key]) => key.startsWith('permission-'))),
+    { 'permission-contents': 'write', 'permission-pull-requests': 'write' });
   const action = prepare.steps.find(s => s.uses?.startsWith('changesets/action@'));
   assert.match(action.uses, /@[a-f0-9]{40}$/);
   assert.match(action.with['github-token'], /steps.app.outputs.token/);

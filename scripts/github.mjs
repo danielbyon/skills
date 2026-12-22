@@ -4,8 +4,8 @@ import { repository } from './version-merge.mjs';
 
 const fields = 'body url author { login } authorAssociation createdAt lastEditedAt editor { login } isMinimized';
 const prefix = '/repos/' + repository;
-const commentsQuery = 'query($number:Int!, $after:String) {' +
-  ' repository(owner:"danielbyon", name:"skills") { pullRequest(number:$number) {' +
+const commentsQuery = subject => 'query($number:Int!, $after:String) {' +
+  ' repository(owner:"danielbyon", name:"skills") { subject: ' + subject + '(number:$number) {' +
   ' comments(first:100, after:$after) { nodes { ' + fields +
   ' } pageInfo { hasNextPage endCursor } } } } }';
 const mandateQuery = 'query($id:ID!) { node(id:$id) { ... on IssueComment { ' + fields + ' } } }';
@@ -34,6 +34,18 @@ export function github(token, request = fetch, run = execFileSync) {
       if (items.length < 100) return result;
     }
   }
+  async function comments(subject, number) {
+    const result = [];
+    let after = null;
+    do {
+      const { data } = await call('/graphql', { query: commentsQuery(subject), variables: { number, after } });
+      const { nodes, pageInfo } = data.repository.subject.comments;
+      result.push(...nodes);
+      if (!pageInfo.hasNextPage) return result;
+      assert(pageInfo.endCursor && pageInfo.endCursor !== after, 'Invalid comment cursor');
+      after = pageInfo.endCursor;
+    } while (true);
+  }
   return {
     async pull(merge) {
       const pulls = (await list('/commits/' + merge + '/pulls'))
@@ -42,18 +54,8 @@ export function github(token, request = fetch, run = execFileSync) {
       return call(prefix + '/pulls/' + pulls[0].number);
     },
     commit: sha => call(prefix + '/git/commits/' + sha),
-    async comments(number) {
-      const result = [];
-      let after = null;
-      do {
-        const { data } = await call('/graphql', { query: commentsQuery, variables: { number, after } });
-        const { nodes, pageInfo } = data.repository.pullRequest.comments;
-        result.push(...nodes);
-        if (!pageInfo.hasNextPage) return result;
-        assert(pageInfo.endCursor && pageInfo.endCursor !== after, 'Invalid comment cursor');
-        after = pageInfo.endCursor;
-      } while (true);
-    },
+    comments: number => comments('pullRequest', number),
+    setup: () => comments('issue', 3),
     async mandate(id) {
       const { data } = await call('/graphql', { query: mandateQuery, variables: { id } });
       return data.node;
