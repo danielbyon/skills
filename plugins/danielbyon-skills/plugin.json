@@ -1,8 +1,10 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "danielbyon-skills",
-  "version": "0.0.0",
+  "version": "1.0.0",
   "description": "Daniel Byon’s collection of agent skills.",
-  "author": { "name": "danielbyon" },
+  "author": {
+    "name": "danielbyon"
+  },
   "repository": "https://github.com/danielbyon/skills"
 }
