@@ -52,6 +52,8 @@ Give each reviewer the following brief with the actual values and relevant check
 
 ## 5. Report privately per target
 
+Use the following order for **each** target, including short and multi-target replies. Use the target and revision as the heading. Reserve the verdict for the last line.
+
 1. Lead with verified findings in severity order, or state that none were confirmed. Give each a stable ID, concise title, severity, precise location, evidence or counterexample, practical consequence and recommended correction. Judge credible impact and exposure. Use **P0** for critical immediate impact, **P1** for a serious defect or significant risk, **P2** for a material issue with narrower impact and **P3** for a minor actionable issue.
 2. On re-review, exercise the original failure, check the correction for regressions and look for missed or new defects. Preserve IDs through severity and ordering changes. Assign fresh IDs to new defects. Give each known prior ID one reasoned disposition from the table below. If history is missing, disclose it, identify any unverifiable resolutions and proceed with a fresh review. Never reconstruct unknown IDs or claim unsupported closure.
 3. Name the reviewed revision, relevant base and related versions. Summarize completed/applicable, delegated and lead totals. Explain exclusions, fallbacks, unresolved questions and material limitations even on a clean result. Keep individual reports and supporting detail private unless requested.
